@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlencode
 
 import httpx
+from pydantic import BaseModel, ValidationError
 from sqlalchemy.orm import Session
 
 from tidal.config import Settings
@@ -16,6 +16,34 @@ from tidal.time import utcnow_iso
 
 class AuctionScanLookupError(RuntimeError):
     """Raised when AuctionScan cannot be queried successfully."""
+
+
+class _KickOccurrence(BaseModel):
+    tx_hash: str
+
+
+class _Round(BaseModel):
+    chain_id: int
+    auction_address: str
+    from_token: str | None = None
+    occurrence: _KickOccurrence
+    round_id: int
+
+    def matches_kick(self, chain_id: int, auction: str, token: str, tx_hash: str) -> bool:
+        # The tx_hash filter includes takes, and a batch kick can start several token rounds.
+        return (
+            self.chain_id == chain_id
+            and self.auction_address.lower() == auction.lower()
+            and self.occurrence.tx_hash.lower() == tx_hash.lower()
+            and self.from_token is not None
+            and self.from_token.lower() == token.lower()
+        )
+
+
+class _RoundsPage(BaseModel):
+    rounds: list[_Round]
+    page: int
+    has_next: bool
 
 
 @dataclass(slots=True)
@@ -49,14 +77,13 @@ class AuctionScanService:
         if self._should_skip_recheck(kick["auctionscan_last_checked_at"]):
             return self.kick_logs.build_auctionscan_response(kick, resolved=False, cached=False)
 
-        round_payload = await self._lookup_round(
+        round_id = await self._lookup_round(
             auction_address=str(kick["auction_address"]),
             from_token=str(kick["token_address"]),
             transaction_hash=str(kick["tx_hash"]),
         )
         checked_at = utcnow_iso()
-        if round_payload and round_payload.get("round_id") is not None:
-            round_id = int(round_payload["round_id"])
+        if round_id is not None:
             if self.persist:
                 self.kick_logs.persist_auctionscan_match(
                     kick_id, round_id=round_id, checked_at=checked_at, matched_at=checked_at,
@@ -98,35 +125,38 @@ class AuctionScanService:
 
         return result
 
-    async def _lookup_round(self, *, auction_address: str, from_token: str, transaction_hash: str) -> dict[str, object] | None:
+    async def _lookup_round(self, *, auction_address: str, from_token: str, transaction_hash: str) -> int | None:
+        url = f"{self.settings.auctionscan_api_base_url.rstrip('/')}/rounds"
         params = {
             "chain_id": self.settings.chain_id,
-            "from_token": from_token,
-            "transaction_hash": transaction_hash,
+            "auction_address": auction_address,
+            "tx_hash": transaction_hash,
         }
-        request_url = (
-            f"{self.settings.auctionscan_api_base_url.rstrip('/')}/auctions/"
-            f"{auction_address}/rounds?{urlencode(params)}"
-        )
+        match = None
+        page_number = 1
         try:
             async with httpx.AsyncClient(timeout=self.settings.price_timeout_seconds) as client:
-                response = await client.get(request_url, headers={"Accept": "application/json"})
-        except httpx.HTTPError as exc:
-            raise AuctionScanLookupError(f"AuctionScan request failed: {exc}") from exc
-
-        if response.status_code == 404:
-            return None
-        if response.status_code >= 400:
-            raise AuctionScanLookupError(f"AuctionScan request failed with HTTP {response.status_code}")
-
-        payload = response.json()
-        if not isinstance(payload, dict):
-            return None
-        rounds = payload.get("rounds")
-        if not isinstance(rounds, list) or not rounds:
-            return None
-        first = rounds[0]
-        return first if isinstance(first, dict) else None
+                while True:
+                    response = await client.get(url, params={**params, "page": page_number})
+                    response.raise_for_status()
+                    page = _RoundsPage.model_validate_json(response.content, strict=True)
+                    if page.page != page_number or (page.has_next and not page.rounds):
+                        raise AuctionScanLookupError("AuctionScan returned inconsistent round pagination")
+                    for item in page.rounds:
+                        if not item.matches_kick(self.settings.chain_id, auction_address, from_token, transaction_hash):
+                            continue
+                        if match is not None and match != item.round_id:
+                            raise AuctionScanLookupError("AuctionScan returned multiple rounds for the same kick")
+                        match = item.round_id
+                    if not page.has_next:
+                        return match
+                    page_number += 1
+        except httpx.HTTPStatusError as exc:
+            raise AuctionScanLookupError(f"AuctionScan request failed with HTTP {exc.response.status_code}") from exc
+        except httpx.RequestError as exc:
+            raise AuctionScanLookupError(f"AuctionScan request failed: {exc.__class__.__name__}") from exc
+        except ValidationError as exc:
+            raise AuctionScanLookupError("AuctionScan returned an invalid rounds response") from exc
 
     def _build_checked_before_cutoff(self) -> str | None:
         if self.settings.auctionscan_recheck_seconds <= 0:

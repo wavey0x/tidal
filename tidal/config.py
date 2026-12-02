@@ -21,6 +21,9 @@ from tidal.paths import default_server_config_path, default_server_env_path, res
 from tidal.transaction_service.kick_policy import KickConfig, build_kick_config
 
 
+AUCTIONSCAN_API_BASE_URL = "https://api.auctionscan.info/api"
+
+
 class MonitoredFeeBurner(BaseModel):
     """Static fee burner registration from server config."""
 
@@ -125,7 +128,7 @@ class Settings(BaseSettings):
     price_delay_seconds: float = Field(default=0.25, alias="PRICE_DELAY_SECONDS")
     auctionscan_base_url: str = Field(default="https://auctionscan.info", alias="AUCTIONSCAN_BASE_URL")
     auctionscan_api_base_url: str = Field(
-        default="https://auctionscan.info/api",
+        default=AUCTIONSCAN_API_BASE_URL,
         alias="AUCTIONSCAN_API_BASE_URL",
     )
     auctionscan_recheck_seconds: int = Field(default=90, alias="AUCTIONSCAN_RECHECK_SECONDS")
@@ -182,6 +185,14 @@ class Settings(BaseSettings):
         default_factory=list,
         alias="TIDAL_API_CORS_ALLOWED_ORIGINS",
     )
+
+    @field_validator("auctionscan_api_base_url")
+    @classmethod
+    def _migrate_auctionscan_api_origin(cls, value: str) -> str:
+        # Older server configs explicitly pin the former public API origin.
+        if value.rstrip("/") == "https://auctionscan.info/api":
+            return AUCTIONSCAN_API_BASE_URL
+        return value
 
     @field_validator("tidal_api_cors_allowed_origins", mode="before")
     @classmethod

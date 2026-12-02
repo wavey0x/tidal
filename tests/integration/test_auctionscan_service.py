@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 from sqlalchemy import create_engine, insert, select
 from sqlalchemy.orm import Session
@@ -7,6 +8,12 @@ from sqlalchemy.orm import Session
 from tidal.auctionscan import AuctionScanService
 from tidal.config import Settings
 from tidal.persistence import models
+
+
+def _mock_rounds_api(monkeypatch, handler):
+    transport = httpx.MockTransport(handler)
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(transport=transport, **kwargs))
 
 
 def _insert_kick(
@@ -78,13 +85,30 @@ async def test_enrich_pending_kicks_persists_round_match(monkeypatch) -> None:
             auctionscan_last_checked_at=stale_checked_at,
         )
 
-        async def fake_lookup_round(*, auction_address: str, from_token: str, transaction_hash: str):
-            assert auction_address == "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            assert from_token == "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
-            assert transaction_hash == "0x1111"
-            return {"round_id": 42}
+        def rounds_api(request: httpx.Request):
+            assert request.url.host == "api.auctionscan.info"
+            assert request.url.path == "/api/rounds"
+            page = int(request.url.params["page"])
+            assert dict(request.url.params) == {
+                "chain_id": "1", "auction_address": "0x" + "a" * 40,
+                "tx_hash": "0x1111", "page": str(page),
+            }
+            matching = {
+                "round_id": 42, "auction_address": "0x" + "A" * 40, "chain_id": 1,
+                "from_token": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+                "occurrence": {"tx_hash": "0x1111"},
+            }
+            if page == 1:
+                rounds = [
+                    {**matching, "round_id": 40, "occurrence": {"tx_hash": "0x9999"}},
+                    {**matching, "round_id": 41, "from_token": "0x" + "b" * 40},
+                ]
+            else:
+                assert page == 2
+                rounds = [matching]
+            return httpx.Response(200, json={"rounds": rounds, "page": page, "has_next": page == 1})
 
-        monkeypatch.setattr(service, "_lookup_round", fake_lookup_round)
+        _mock_rounds_api(monkeypatch, rounds_api)
 
         result = await service.enrich_pending_kicks(limit=5)
 
@@ -106,7 +130,12 @@ async def test_enrich_pending_kicks_persists_round_match(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_enrich_pending_kicks_records_checks_and_continues_on_errors(monkeypatch) -> None:
+@pytest.mark.parametrize(("error_status", "message"), [
+    (402, "AuctionScan request failed with HTTP 402"),
+    (404, "AuctionScan request failed with HTTP 404"),
+    (200, "AuctionScan returned an invalid rounds response"),
+])
+async def test_enrich_pending_kicks_records_checks_and_continues_on_errors(monkeypatch, error_status, message) -> None:
     engine = create_engine("sqlite:///:memory:", future=True)
     models.metadata.create_all(engine)
 
@@ -131,13 +160,12 @@ async def test_enrich_pending_kicks_records_checks_and_continues_on_errors(monke
             created_at="2026-04-04T10:00:00+00:00",
         )
 
-        async def fake_lookup_round(*, auction_address: str, from_token: str, transaction_hash: str):
-            del from_token
-            if transaction_hash == "0x1111":
-                return None
-            raise RuntimeError(f"lookup failed for {auction_address}")
+        def rounds_api(request: httpx.Request):
+            if request.url.params["tx_hash"] == "0x1111":
+                return httpx.Response(200, json={"rounds": [], "page": 1, "has_next": False})
+            return httpx.Response(error_status, text="Endpoint unavailable")
 
-        monkeypatch.setattr(service, "_lookup_round", fake_lookup_round)
+        _mock_rounds_api(monkeypatch, rounds_api)
 
         result = await service.enrich_pending_kicks(limit=5)
 
@@ -146,7 +174,7 @@ async def test_enrich_pending_kicks_records_checks_and_continues_on_errors(monke
         assert result.kicks_resolved == 0
         assert result.kicks_unresolved == 1
         assert result.kicks_failed == 1
-        assert result.error_messages == [f"kick_id={failed_kick_id} lookup failed for 0xcccccccccccccccccccccccccccccccccccccccc"]
+        assert result.error_messages == [f"kick_id={failed_kick_id} {message}"]
 
         rows = session.execute(
             select(models.kick_txs).order_by(models.kick_txs.c.id.asc())

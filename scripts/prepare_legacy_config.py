@@ -89,6 +89,10 @@ def prepare(legacy_python, repository, home, output, destination):
         raise ValueError('Additional legacy execution-profile differences require review: ' +
                          ', '.join(extra_policy) + '; ' + json.dumps(public_differences))
     policy = {key: value for key, value in scan.items() if key in Settings.model_fields and key not in SECRET_FIELDS}
+    # The legacy settings dump includes defaults. Drop the retired public URL
+    # so the generated server.yml inherits the release's AuctionScan endpoint.
+    if policy.get('auctionscan_api_base_url', '').rstrip('/') == 'https://auctionscan.info/api':
+        del policy['auctionscan_api_base_url']
     policy['kick'] = yaml.safe_load(Path(old['scan']['config_path']).read_text())['kick']
     policy.update(txn_keystore_path=str(destination / 'server-keystore.json'),
                   managed_signers={name: old['scan']['signer'] for name in ('scan', 'kick')},

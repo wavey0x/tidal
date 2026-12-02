@@ -16,6 +16,13 @@ For base settings, process environment overrides the selected secret file,
 which overrides YAML and then code defaults. Explicit execution profiles apply
 after base settings. One-off CLI policy flags override the selected profile.
 
+AuctionScan round lookups default to `https://api.auctionscan.info/api`.
+When upgrading to the release that queries `/rounds`, remove any
+`auctionscan_api_base_url: https://auctionscan.info/api` entry from the
+deployment YAML so the scanner inherits the current endpoint. If you operate
+your own compatible API, set its URL explicitly. Dashboard links use the
+separate `auctionscan_base_url` setting, which defaults to `https://auctionscan.info`.
+
 The tracked YAML includes chain ID, AuctionKicker/factory addresses, monitored
 fee burners, scanner policy and the complete `kick:` pricing/ignore policy.
 Preserve that policy during deployment and recovery. The explicit profiles are:

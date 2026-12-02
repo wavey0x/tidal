@@ -61,6 +61,22 @@ def test_effective_policy_and_secrets_are_preserved_without_public_disclosure(tm
     assert calls[1][1]["env"]["TXN_KEYSTORE_PATH"] == str(output / "server-keystore.json")
 
 
+@pytest.mark.parametrize(("legacy_url", "expected"), [
+    ("https://auctionscan.info/api/", None),
+    ("https://indexer.example/api", "https://indexer.example/api"),
+])
+def test_migrated_auctionscan_endpoint(tmp_path, legacy, legacy_url, expected):
+    old, _, _ = legacy
+    old["scan"]["settings"]["auctionscan_api_base_url"] = legacy_url
+    output = tmp_path / "candidate"
+    prepare_module.prepare("/old/python", tmp_path, tmp_path / ".tidal", output, tmp_path / "installed")
+    policy = yaml.safe_load((output / "server.yml").read_text())
+    if expected is None:
+        assert "auctionscan_api_base_url" not in policy
+    else:
+        assert policy["auctionscan_api_base_url"] == expected
+
+
 @pytest.mark.parametrize("difference", ["identity", "policy"])
 def test_unexpected_identity_or_policy_difference_refuses_before_creating_candidate(tmp_path, legacy, difference):
     old, calls, _ = legacy

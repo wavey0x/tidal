@@ -1,6 +1,6 @@
 import pytest
 import yaml
-from tidal.config import Settings, load_settings, load_server_settings
+from tidal.config import load_settings, load_server_settings
 from tidal.resources import read_template_text
 from tidal.paths import default_txn_lock_path
 
@@ -114,15 +114,6 @@ kick:
     assert settings.txn_base_fee_cap_gwei == 5.0
     assert settings.kick_config.pricing_policy.default_profile_name == "volatile"
     assert settings.kick_config.no_fill_policy.retry_delays_minutes == (720, 1440)
-
-
-@pytest.mark.parametrize(("configured", "expected"), [
-    ("https://auctionscan.info/api/", "https://api.auctionscan.info/api"),
-    ("https://indexer.example/api", "https://indexer.example/api"),
-])
-def test_auctionscan_api_origin_override(monkeypatch, configured, expected) -> None:
-    monkeypatch.setenv("AUCTIONSCAN_API_BASE_URL", configured)
-    assert Settings().auctionscan_api_base_url == expected
 
 
 def test_load_server_settings_does_not_fall_back_to_client_env_file(tmp_path, monkeypatch) -> None:
